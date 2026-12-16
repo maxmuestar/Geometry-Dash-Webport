@@ -84,6 +84,9 @@ mobile-specific behaviours:
   open the system keyboard and type; Backspace, Enter and Escape work as usual.
 * **Pause button (⏸):** on mobile, it sends Escape to open the pause menu while
   a level is running.
+* **Mod menu (M):** press M or Tab on desktop, or tap M on touch devices.
+  Unlock-all-icons and auto-retry changes update the local save and reload the
+  game. Noclip is not available in this WebAssembly build.
 * **Saving:** progress is also flushed on `pagehide`, which is the only reliable
   hook on iOS Safari.
 * **Performance:** MSAA is disabled (the largest avoidable GPU cost at 1080p)

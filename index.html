@@ -1079,6 +1079,12 @@ ensureTimer();
     event.preventDefault();
     event.stopImmediatePropagation();
   }
+  function isEditableTarget(target) {
+    if (!target) return false;
+    if (target.isContentEditable) return true;
+    var tagName = String(target.tagName || '').toLowerCase();
+    return tagName === 'input' || tagName === 'textarea' || tagName === 'select';
+  }
   function focusMenuButton(index) {
     if (!menu) return;
     var buttons = menu.querySelectorAll('button:not(:disabled)');
@@ -1135,7 +1141,7 @@ ensureTimer();
     if (menuOpen) {
       stopKeyEvent(event);
       if (event.repeat) return;
-      if (event.code === 'Tab' || event.code === 'Escape') {
+      if (event.code === 'Tab' || event.code === 'Escape' || event.code === 'KeyM') {
         blockedUntilUp[event.code] = true;
         setMenuOpen(false);
       } else if (event.code === 'ArrowDown' || event.code === 'ArrowRight') {
@@ -1150,6 +1156,12 @@ ensureTimer();
                  menu.contains(document.activeElement)) {
         document.activeElement.click();
       }
+      return;
+    }
+    if (event.code === 'KeyM' && !isEditableTarget(event.target)) {
+      stopKeyEvent(event);
+      blockedUntilUp[event.code] = true;
+      setMenuOpen(true);
       return;
     }
     if (event.code === 'Tab') {
@@ -1195,6 +1207,228 @@ ensureTimer();
     menu.querySelectorAll('button').forEach(function (button) {
       button.disabled = value || button.getAttribute('data-current') === 'true';
     });
+  }
+  var iconUnlockRanges = [
+    { prefix: 'i', first: 1, last: 512 },
+    { prefix: 'ship', first: 1, last: 256 },
+    { prefix: 'ball', first: 1, last: 256 },
+    { prefix: 'bird', first: 1, last: 256 },
+    { prefix: 'dart', first: 1, last: 256 },
+    { prefix: 'robot', first: 1, last: 256 },
+    { prefix: 'spider', first: 1, last: 256 },
+    { prefix: 'swing', first: 1, last: 256 },
+    { prefix: 'jetpack', first: 1, last: 128 },
+    { prefix: 'special', first: 1, last: 128 },
+    { prefix: 'c0', first: 0, last: 128 },
+    { prefix: 'c1', first: 0, last: 128 },
+    { prefix: 'death', first: 1, last: 64 },
+    { prefix: 'shipstreak', first: 1, last: 64 }
+  ];
+  var gameManagerPath = '/AppData/CCGameManager.dat';
+  var gameManagerRecordKey = 'AppData/CCGameManager.dat';
+
+  function xorGameSaveBytes(bytes) {
+    var output = new Uint8Array(bytes.length);
+    for (var i = 0; i < bytes.length; ++i) output[i] = bytes[i] ^ 11;
+    return output;
+  }
+  async function transformGameSaveGzip(bytes, StreamConstructor) {
+    if (typeof StreamConstructor !== 'function')
+      throw new Error('This browser does not support game-save compression.');
+    var stream = new Blob([bytes]).stream().pipeThrough(new StreamConstructor('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  function readPlistEntries(dictionary) {
+    var children = dictionary.children;
+    if (children.length % 2 !== 0) throw new Error('The game save has an incomplete dictionary.');
+    var entries = Object.create(null);
+    for (var i = 0; i < children.length; i += 2) {
+      var key = children[i];
+      if (key.localName !== 'key' ||
+          Object.prototype.hasOwnProperty.call(entries, key.textContent))
+        throw new Error('The game save has an invalid dictionary.');
+      entries[key.textContent] = children[i + 1];
+    }
+    return entries;
+  }
+  async function decodeGameManagerSave(bytes) {
+    if (typeof DecompressionStream !== 'function')
+      throw new Error('This browser does not support game-save decompression.');
+    var encoded = new TextDecoder('ascii').decode(xorGameSaveBytes(asBytes(bytes)));
+    var base64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+    if (base64.length % 4 === 1) throw new Error('The game save has invalid Base64 data.');
+    base64 += '='.repeat((4 - base64.length % 4) % 4);
+    var xmlBytes = await transformGameSaveGzip(decodeBase64(base64), DecompressionStream);
+    var xml = new TextDecoder('utf-8', { fatal: true }).decode(xmlBytes);
+    var document = new DOMParser().parseFromString(xml, 'application/xml');
+    if (document.getElementsByTagName('parsererror').length)
+      throw new Error('The game save XML could not be parsed.');
+    var root = document.documentElement;
+    var gameDictionary = root && root.localName === 'plist' ? root.firstElementChild : null;
+    if (!gameDictionary || gameDictionary.localName !== 'dict')
+      throw new Error('The game save does not contain a plist dictionary.');
+    var gameEntries = readPlistEntries(gameDictionary);
+    var valueKeeper = gameEntries.valueKeeper;
+    if (valueKeeper && valueKeeper.localName !== 'dict')
+      throw new Error('The game save has an invalid value keeper.');
+    if (!valueKeeper) {
+      var key = document.createElement('key');
+      key.textContent = 'valueKeeper';
+      valueKeeper = document.createElement('dict');
+      gameDictionary.appendChild(key);
+      gameDictionary.appendChild(valueKeeper);
+    }
+    return {
+      document: document,
+      valueKeeper: valueKeeper,
+      entries: readPlistEntries(valueKeeper)
+    };
+  }
+  function setPlistBoolean(document, dictionary, entries, key, enabled) {
+    var value = entries[key];
+    var tagName = enabled ? 'true' : 'false';
+    if (value) {
+      if (value.localName === tagName) return false;
+      var replacement = document.createElement(tagName);
+      value.parentNode.replaceChild(replacement, value);
+      entries[key] = replacement;
+      return true;
+    }
+    var keyNode = document.createElement('key');
+    keyNode.textContent = key;
+    var valueNode = document.createElement(tagName);
+    dictionary.appendChild(keyNode);
+    dictionary.appendChild(valueNode);
+    entries[key] = valueNode;
+    return true;
+  }
+  function plistBooleanValue(value) {
+    if (!value || value.localName === 'false') return false;
+    if (value.localName === 'true') return true;
+    if (value.localName === 'integer' || value.localName === 'real')
+      return Number(value.textContent) !== 0;
+    if (value.localName === 'string')
+      return value.textContent === '1' || value.textContent === 'true';
+    throw new Error('The game save contains an invalid boolean value.');
+  }
+  async function encodeGameManagerSave(document) {
+    if (typeof CompressionStream !== 'function')
+      throw new Error('This browser does not support game-save compression.');
+    var xml = new TextEncoder().encode(new XMLSerializer().serializeToString(document));
+    var compressed = await transformGameSaveGzip(xml, CompressionStream);
+    var base64 = encodeBase64(compressed).replace(/\+/g, '-').replace(/\//g, '_');
+    return xorGameSaveBytes(new TextEncoder().encode(base64));
+  }
+  function gameSaveBytesEqual(left, right) {
+    var first = asBytes(left), second = asBytes(right);
+    if (first.length !== second.length) return false;
+    for (var i = 0; i < first.length; ++i)
+      if (first[i] !== second[i]) return false;
+    return true;
+  }
+  function unlockAllIcons(gameSave) {
+    var changed = 0;
+    iconUnlockRanges.forEach(function (range) {
+      for (var id = range.first; id <= range.last; ++id) {
+        if (setPlistBoolean(gameSave.document, gameSave.valueKeeper,
+            gameSave.entries, range.prefix + '_' + id, true))
+          ++changed;
+      }
+    });
+    return {
+      changed: changed,
+      message: changed ? 'All icons unlocked.' : 'All configured icon unlocks are already set.'
+    };
+  }
+  function toggleAutoRetry(gameSave) {
+    var enabled = !plistBooleanValue(gameSave.entries.gv_0026);
+    var changed = setPlistBoolean(gameSave.document, gameSave.valueKeeper,
+      gameSave.entries, 'gv_0026', enabled);
+    return {
+      changed: changed,
+      message: 'Auto-retry ' + (enabled ? 'enabled.' : 'disabled.')
+    };
+  }
+  async function updateGameManagerSave(confirmMessage, update) {
+    if (!window.__gdRuntimeReady || !window.__gdSavesRestored) {
+      setStatus('The game is not ready to update progress.', true);
+      return;
+    }
+    if (window.gdInLevel === true) {
+      setStatus('Exit the current level before changing game progress.', true);
+      return;
+    }
+    if (!confirm(confirmMessage)) return;
+    setBusy(true);
+    var fs = null, original = null, savesPaused = false, modified = false;
+    try {
+      savesPaused = true;
+      await pauseSaves();
+      fs = window.Module && Module.FS;
+      if (!fs || !fs.analyzePath || !fs.readFile || !fs.writeFile)
+        throw new Error('The game save filesystem is unavailable.');
+      if (typeof Module._gd_request_save !== 'function')
+        throw new Error('The game save API is unavailable.');
+      var saveRequest = Module._gd_request_save();
+      if (saveRequest && typeof saveRequest.then === 'function') await saveRequest;
+      await new Promise(function (resolve) {
+        requestAnimationFrame(function () { requestAnimationFrame(resolve); });
+      });
+      if (!fs.analyzePath(gameManagerPath).exists)
+        throw new Error('The game manager save file was not found.');
+      original = asBytes(fs.readFile(gameManagerPath)).slice();
+      var gameSave = await decodeGameManagerSave(original);
+      var result = update(gameSave);
+      if (!result || !result.changed) {
+        resumeSaves();
+        savesPaused = false;
+        setBusy(false);
+        setStatus(result && result.message ? result.message : 'No save changes were needed.');
+        return;
+      }
+      var updated = await encodeGameManagerSave(gameSave.document);
+      fs.writeFile(gameManagerPath, updated);
+      modified = true;
+      if (typeof gdSaveSignatures !== 'undefined')
+        delete gdSaveSignatures[gameManagerRecordKey];
+      if (typeof saveAppData !== 'function')
+        throw new Error('The game save persistence API is unavailable.');
+      await saveAppData();
+      var records = await readRecords('gdwasm_saves', [gameManagerRecordKey]);
+      if (!gameSaveBytesEqual(records[gameManagerRecordKey], updated))
+        throw new Error('The updated game save could not be verified.');
+      setStatus(result.message + ' Reloading game...');
+      reloadWithoutSaving();
+    } catch (error) {
+      var rollbackFailed = false;
+      if (modified && original && fs) {
+        try {
+          fs.writeFile(gameManagerPath, original);
+          if (typeof gdSaveSignatures !== 'undefined')
+            delete gdSaveSignatures[gameManagerRecordKey];
+          await saveAppData();
+          var restored = await readRecords('gdwasm_saves', [gameManagerRecordKey]);
+          if (!gameSaveBytesEqual(restored[gameManagerRecordKey], original))
+            throw new Error('The previous save could not be verified.');
+        } catch (rollbackError) {
+          rollbackFailed = true;
+          console.error('Could not restore the previous game save:', rollbackError);
+        }
+      }
+      if (savesPaused) {
+        try { resumeSaves(); }
+        catch (resumeError) {
+          rollbackFailed = true;
+          console.error('Could not resume game autosave:', resumeError);
+        }
+      }
+      setBusy(false);
+      var detail = error && error.message ? error.message : String(error);
+      setStatus(rollbackFailed
+        ? 'Save update failed and recovery could not be verified: ' + detail
+        : 'Could not update the local game save: ' + detail, true);
+      console.error('Could not update the local game save:', error);
+    }
   }
   function songRecordName(key, database) {
     var value = String(key).replace(/\\/g, '/');
@@ -1645,6 +1879,7 @@ ensureTimer();
     var style = document.createElement('style');
     style.textContent = '#gdUtilityMenu{position:fixed;top:clamp(6px,1.4vmin,14px);right:clamp(6px,1.4vmin,14px);z-index:70;width:min(22.5em,calc(100vw - 2em));max-height:calc(100vh - 2em);max-height:calc(100dvh - 2em);overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box;padding:1.15em;background:rgba(15,15,18,.97);border:1px solid #34343a;border-radius:.67em;box-shadow:0 .67em 2.33em #0009;color:#ddd;font:clamp(7px,2.8vmin,12px)/1.45 monospace;opacity:0;pointer-events:none;transition:opacity .18s ease}#gdUtilityMenu.is-open{opacity:1;pointer-events:auto;transition-duration:.23s}#gdUtilityMenu[hidden]{display:none}#gdUtilityMenu,#gdUtilityMenu *{font-family:monospace!important}#gdUtilityMenu h2{margin:0 0 .83em;color:#eee;font:1em monospace}#gdUtilityMenu .gdMenuButtons{display:grid;gap:.5em}#gdUtilityMenu button{width:100%;padding:.58em .75em;border:1px solid #38383e;border-radius:.42em;background:#1b1b20;color:#ddd;text-align:left;font:inherit;cursor:pointer}#gdUtilityMenu button:hover:not(:disabled),#gdUtilityMenu button:focus-visible{background:#292930;border-color:#666;outline:none}#gdUtilityMenu button:disabled{opacity:.55;cursor:wait}#gdMenuHint{margin-top:.75em;color:#85858c;font-size:.83em}#gdMenuStatus{min-height:0;margin-top:0;color:#b9d8b9;font-size:.92em}#gdMenuStatus:not(:empty){margin-top:.67em}#gdMenuStatus.error{color:#ffaaaa}#gdMenuFile{display:none}';
     style.textContent += '#gdUtilityMenu button[aria-pressed="true"]{background:#292930;border-color:#777;color:#fff}';
+    style.textContent += '#gdUtilityMenu h3{margin:1em 0 .5em;color:#aaa;font:1em monospace}#gdUtilityMenu .gdMenuNote{margin:.75em 0 0;color:#92929a;font-size:.85em}';
     document.head.appendChild(style);
     menu = document.createElement('section');
     menu.id = 'gdUtilityMenu';
@@ -1655,7 +1890,11 @@ ensureTimer();
     menu.setAttribute('aria-busy', 'false');
     var activeResolution = currentResolution();
     var antialiasingEnabled = currentAntialiasing();
-    menu.innerHTML = '<div class="gdMenuButtons">' +
+    menu.innerHTML = '<h3>Cheats</h3><div class="gdMenuButtons">' +
+      '<button type="button" data-action="unlock-icons">Unlock all icons</button>' +
+      '<button type="button" data-action="auto-retry">Toggle auto-retry</button>' +
+      '</div><div class="gdMenuNote">Noclip is unavailable in this build because collision handling is inside the WASM engine.</div>' +
+      '<h3>Tools</h3><div class="gdMenuButtons">' +
       '<button type="button" data-action="export">Export progress</button>' +
       '<button type="button" data-action="import">Import progress</button>' +
       '<button type="button" data-action="reset">Reset progress</button>' +
@@ -1668,7 +1907,7 @@ ensureTimer();
       '<button type="button" data-action="resolution" data-resolution="low">Resolution: Low</button>' +
       '<button type="button" data-action="resolution" data-resolution="med">Resolution: Medium</button>' +
       '<button type="button" data-action="resolution" data-resolution="high">Resolution: High</button>' +
-      '</div><div id="gdMenuHint">Tab or Esc to close</div>' +
+      '</div><div id="gdMenuHint">M, Tab, or Esc to close</div>' +
       '<div id="gdMenuStatus" role="status" aria-live="polite"></div>' +
       '<input id="gdMenuFile" type="file" accept="application/json,.json">';
     menu.querySelectorAll('button[data-resolution]').forEach(function (button) {
@@ -1679,14 +1918,24 @@ ensureTimer();
     });
     var title = document.createElement('h2');
     title.id = 'gdMenuTitle';
-    title.textContent = 'Tools Menu';
+    title.textContent = 'Mod Menu';
     menu.insertBefore(title, menu.firstChild);
     document.body.insertBefore(menu, document.body.firstChild);
     menu.addEventListener('click', function (event) {
       var button = event.target.closest('button[data-action]');
       if (!button || busy) return;
       var action = button.getAttribute('data-action');
-      if (action === 'export') {
+      if (action === 'unlock-icons') {
+        updateGameManagerSave(
+          'Unlock all icons in the local save? The game will reload to apply the change.',
+          unlockAllIcons
+        );
+      } else if (action === 'auto-retry') {
+        updateGameManagerSave(
+          'Toggle auto-retry in the local save? The game will reload to apply the change.',
+          toggleAutoRetry
+        );
+      } else if (action === 'export') {
         setBusy(true);
         exportProgress().then(function () { setStatus('Exported.'); })
           .catch(function () { setStatus('Could not export progress.', true); })
@@ -4439,6 +4688,8 @@ document.addEventListener('pointerdown',firstPointerDown,true);
 <style id="gd-mobile-tab">
 #gdTabBtn{position:fixed;left:calc(10px + var(--gd-l));top:calc(10px + var(--gd-t));z-index:30;width:42px;height:42px;border-radius:50%;border:1px solid #555;background:rgba(10,10,10,.55);color:#eee;font:14px/1 monospace;display:none;padding:0;touch-action:manipulation;}
 @media (pointer:coarse){#gdTabBtn.on{display:block;}}
+#gdModBtn{position:fixed;left:calc(58px + var(--gd-l));top:calc(10px + var(--gd-t));z-index:30;width:42px;height:42px;border-radius:50%;border:1px solid #555;background:rgba(10,10,10,.55);color:#eee;font:14px/1 monospace;display:none;padding:0;touch-action:manipulation;}
+@media (pointer:coarse){#gdModBtn.on{display:block;}}
 </style>
 <style id="gd-mobile-pause">
 #gdPauseBtn{position:fixed;right:calc(10px + var(--gd-r));top:calc(10px + var(--gd-t));z-index:30;width:42px;height:42px;border-radius:50%;border:1px solid #555;background:rgba(10,10,10,.55);color:#eee;font:13px/1 monospace;display:none;padding:0;touch-action:manipulation;}
@@ -4531,6 +4782,25 @@ document.addEventListener('pointerdown',firstPointerDown,true);
       key: 'Tab', code: 'Tab', keyCode: 9, which: 9, bubbles: true, cancelable: true
     }));
     b.blur();
+  });
+  var modButton = document.createElement('button');
+  modButton.id = 'gdModBtn';
+  modButton.type = 'button';
+  modButton.textContent = 'M';
+  modButton.setAttribute('aria-label', 'Open mod menu');
+  modButton.title = 'Mod menu';
+  document.body.appendChild(modButton);
+  modButton.classList.add('on');
+  modButton.addEventListener('click', function (e) {
+    e.preventDefault();
+    e.stopPropagation();
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'm', code: 'KeyM', keyCode: 77, which: 77, bubbles: true, cancelable: true
+    }));
+    window.dispatchEvent(new KeyboardEvent('keyup', {
+      key: 'm', code: 'KeyM', keyCode: 77, which: 77, bubbles: true, cancelable: true
+    }));
+    modButton.blur();
   });
 })();</script>
 <script id="gd-landscape-fullscreen">(function () {
