@@ -1238,13 +1238,25 @@ ensureTimer();
     var stream = new Blob([bytes]).stream().pipeThrough(new StreamConstructor('gzip'));
     return new Uint8Array(await new Response(stream).arrayBuffer());
   }
+  function isPlistElement(node, fullName, compactName) {
+    return !!node && (node.localName === fullName || node.localName === compactName);
+  }
+  function plistElementName(dictionary, fullName, compactName) {
+    if (dictionary.localName === 'd') return compactName;
+    var children = dictionary.children;
+    for (var i = 0; i < children.length; i += 2) {
+      if (isPlistElement(children[i], 'key', 'k'))
+        return children[i].localName === 'k' ? compactName : fullName;
+    }
+    return fullName;
+  }
   function readPlistEntries(dictionary) {
     var children = dictionary.children;
     if (children.length % 2 !== 0) throw new Error('The game save has an incomplete dictionary.');
     var entries = Object.create(null);
     for (var i = 0; i < children.length; i += 2) {
       var key = children[i];
-      if (key.localName !== 'key' ||
+      if (!isPlistElement(key, 'key', 'k') ||
           Object.prototype.hasOwnProperty.call(entries, key.textContent))
         throw new Error('The game save has an invalid dictionary.');
       entries[key.textContent] = children[i + 1];
@@ -1265,16 +1277,16 @@ ensureTimer();
       throw new Error('The game save XML could not be parsed.');
     var root = document.documentElement;
     var gameDictionary = root && root.localName === 'plist' ? root.firstElementChild : null;
-    if (!gameDictionary || gameDictionary.localName !== 'dict')
+    if (!isPlistElement(gameDictionary, 'dict', 'd'))
       throw new Error('The game save does not contain a plist dictionary.');
     var gameEntries = readPlistEntries(gameDictionary);
     var valueKeeper = gameEntries.valueKeeper;
-    if (valueKeeper && valueKeeper.localName !== 'dict')
+    if (valueKeeper && !isPlistElement(valueKeeper, 'dict', 'd'))
       throw new Error('The game save has an invalid value keeper.');
     if (!valueKeeper) {
-      var key = document.createElement('key');
+      var key = document.createElement(plistElementName(gameDictionary, 'key', 'k'));
       key.textContent = 'valueKeeper';
-      valueKeeper = document.createElement('dict');
+      valueKeeper = document.createElement(plistElementName(gameDictionary, 'dict', 'd'));
       gameDictionary.appendChild(key);
       gameDictionary.appendChild(valueKeeper);
     }
@@ -1286,7 +1298,8 @@ ensureTimer();
   }
   function setPlistBoolean(document, dictionary, entries, key, enabled) {
     var value = entries[key];
-    var tagName = enabled ? 'true' : 'false';
+    var compact = plistElementName(dictionary, 'key', 'k') === 'k';
+    var tagName = compact ? (enabled ? 't' : 'f') : (enabled ? 'true' : 'false');
     if (value) {
       if (value.localName === tagName) return false;
       var replacement = document.createElement(tagName);
@@ -1294,7 +1307,7 @@ ensureTimer();
       entries[key] = replacement;
       return true;
     }
-    var keyNode = document.createElement('key');
+    var keyNode = document.createElement(compact ? 'k' : 'key');
     keyNode.textContent = key;
     var valueNode = document.createElement(tagName);
     dictionary.appendChild(keyNode);
@@ -1303,11 +1316,11 @@ ensureTimer();
     return true;
   }
   function plistBooleanValue(value) {
-    if (!value || value.localName === 'false') return false;
-    if (value.localName === 'true') return true;
-    if (value.localName === 'integer' || value.localName === 'real')
+    if (!value || isPlistElement(value, 'false', 'f')) return false;
+    if (isPlistElement(value, 'true', 't')) return true;
+    if (isPlistElement(value, 'integer', 'i') || isPlistElement(value, 'real', 'r'))
       return Number(value.textContent) !== 0;
-    if (value.localName === 'string')
+    if (isPlistElement(value, 'string', 's'))
       return value.textContent === '1' || value.textContent === 'true';
     throw new Error('The game save contains an invalid boolean value.');
   }
